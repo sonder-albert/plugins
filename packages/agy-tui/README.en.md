@@ -29,6 +29,10 @@ Video input requires TUI. Image generation, account management, and quota checks
 are separate from the chat pool. A process crash interrupts its active sessions;
 the next request starts a new process.
 
+If closing a session fails or opening one times out, the next request starts a new process. The previous process can briefly coexist with it while its other sessions finish. Signing out or replacing a login stops that account’s active and draining processes, including pending tool calls.
+
+For a live lifecycle test on macOS or Linux, set `AGY_PATH` to the absolute path of agy and `MAGPIE_E2E_HOME` to a disposable profile under the system temporary directory. Install this checkout and sign in only to `agy-tui` in that profile. Run `python3 test/lifecycle.e2e.py agy-tui close new logout` from the package directory. It starts its own loopback gateway, pauses a real test child to trigger timeouts and checks the original tool result. **Consumes model quota and signs the test profile out.**
+
 Live check (uses subscription quota): with a dedicated loopback gateway and
 a signed-in account, run
 `MAGPIE_E2E_URL=http://127.0.0.1:3425 node test/swarm.e2e.mjs 32`.

@@ -21,18 +21,37 @@ const invoke = {
     name: { type: "string" }, args: { type: "object", additionalProperties: true },
   } },
 }
+// Only healthy hosts accept new sessions. Draining hosts remain reachable
+// for sign-out and shutdown until their own last turn has finished.
 const hosts = new Map()
+const liveHosts = new Set()
 const nonce = (bytes) => randomBytes(bytes).toString("hex")
 const failure = (status, message) => Object.assign(new Error(message), { status })
 const cancelled = () => failure(499, "the request was cancelled")
 const remove = dir => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
 
-export function closeSharedAcp() {
-  return Promise.all([...hosts.values()].map(host => host.stop()))
+export function closeSharedAcp(home) {
+  return Promise.all([...liveHosts].filter(h => home === undefined || h.home === home).map(h => h.stop()))
 }
 
+// Check before looking up parked tool calls as well as before admission.
+// An old loader must never close its successor after a new sign-in.
+export async function checkSharedLogin(home, login) {
+  let stamp
+  try { stamp = await login() } catch {
+    throw failure(503, "Could not verify the agy sign-in")
+  }
+  if (!stamp) throw loginChanged()
+  for (const host of liveHosts) {
+    if (host.home === home && host.stamp !== stamp) host.stop(loginChanged())
+  }
+  return stamp
+}
+
+const loginChanged = () => failure(409, "agy sign-in changed; retry with the current account")
+
 class Host {
-  constructor({ agy, home, env, args, clientInfo }) {
+  constructor({ agy, home, env, args, clientInfo, login }, stamp) {
     this.home = home
     this.dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-"))
     this.policies = path.join(this.dir, "policies")
@@ -52,6 +71,7 @@ class Host {
       throw error
     }
     this.exited = new Promise(resolve => this.child.once("close", () => {
+      liveHosts.delete(this)
       clearTimeout(this.killTimer)
       this.stop(failure(502, "agy acp exited"))
       remove(this.dir).then(resolve)
@@ -64,7 +84,31 @@ class Host {
       try { this.receive(JSON.parse(line)) }
       catch { this.stop(failure(502, "invalid agy ACP response")) }
     })
+    liveHosts.add(this)
+    this.stamp = stamp
+    if (login) this.watchLogin(login)
     this.ready = this.initialize(clientInfo).catch(error => { this.stop(error); throw error })
+  }
+
+  // Magpie can remove or replace just this account from another process.
+  // Its loader has no sign-out callback. A parked turn may see no further
+  // requests, so also check the account-scoped getter while the child lives.
+  watchLogin(login) {
+    this.loginTimer = setTimeout(async () => {
+      if (this.dead) return
+      try {
+        if (await login() !== this.stamp) return this.stop(loginChanged())
+      } catch {
+        // A transient failure to read the auth store is not a logout.
+      }
+      if (!this.dead) this.watchLogin(login)
+    }, 1000)
+    this.loginTimer.unref?.()
+  }
+
+  retire() {
+    if (hosts.get(this.home) === this) hosts.delete(this.home)
+    if (!this.count) this.stop()
   }
 
   async initialize(clientInfo) {
@@ -92,7 +136,7 @@ class Host {
     const promise = new Promise((resolve, reject) => {
       const timer = timeout && setTimeout(() => {
         this.pending.delete(id)
-        if (method === "session/new") this.draining = true
+        if (method === "session/new" || method === "session/resume") this.retire()
         reject(failure(504, 'agy ACP timed out: ' + method))
       }, timeout)
       this.pending.set(id, { resolve, reject, timer })
@@ -159,6 +203,7 @@ class Host {
 
   release() {
     if (--this.count || this.dead) return
+    if (hosts.get(this.home) !== this) return this.stop()
     this.idle = setTimeout(() => this.stop(), 60000)
     this.idle.unref?.()
   }
@@ -168,6 +213,7 @@ class Host {
     this.dead = error
     if (hosts.get(this.home) === this) hosts.delete(this.home)
     clearTimeout(this.idle)
+    clearTimeout(this.loginTimer)
     this.server?.close()
     for (const entry of this.pending.values()) { clearTimeout(entry.timer); entry.reject(error) }
     this.pending.clear()
@@ -377,6 +423,7 @@ class Turn {
   async dispose() {
     const host = this.host
     host.routes.delete(this.key)
+    let deferCleanup = false
     if (this.id) {
       host.sessions.delete(this.id)
       if (this.request) {
@@ -385,28 +432,37 @@ class Turn {
       }
       try {
         await host.rpc("session/close", { sessionId: this.id }, 5000)
-        this.forget?.(this.id)
       } catch {
-        // Never kill a sibling mid-prompt. Retire an unhealthy host once
-        // its remaining sessions drain.
-        host.draining = true
+        deferCleanup = true
+        // New requests get a fresh host. Existing siblings keep this one.
+        host.retire()
+      }
+    }
+    // A late reply can still touch a conversation that timed out. Keep
+    // only its id and cleanup callback, never the turn's history, until exit.
+    const id = this.id
+    const forget = this.forget
+    if (id && forget) {
+      if (deferCleanup) host.exited.then(() => forget(id)).catch(() => {})
+      else {
+        try { forget(id) } catch {}
       }
     }
     if (this.policy) await remove(this.policy)
     if (this.dir) await remove(this.dir)
     host.release()
-    if (host.draining && !host.count) host.stop()
   }
 }
 
 export async function sharedTurn(opts) {
   if (opts.signal?.aborted) throw cancelled()
+  const stamp = opts.login && await checkSharedLogin(opts.home, opts.login)
+  if (opts.signal?.aborted) throw cancelled()
   let host = hosts.get(opts.home)
   if (!host) {
-    host = new Host(opts)
+    host = new Host(opts, stamp)
     hosts.set(opts.home, host)
   }
-  if (host.draining) throw failure(503, "agy ACP is restarting; retry shortly")
   clearTimeout(host.idle)
   host.count++
   const turn = new Turn(host, opts)
