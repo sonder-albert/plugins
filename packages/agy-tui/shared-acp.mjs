@@ -27,10 +27,80 @@ const hosts = new Map()
 const liveHosts = new Set()
 const nonce = (bytes) => randomBytes(bytes).toString("hex")
 const failure = (status, message) => Object.assign(new Error(message), { status })
+// agy 1.6.5 can report an over-limit prompt as a warning message and a
+// successful end_turn with no usage. Let Codex see the real error so it
+// can compact. Only classify the exact CLI diagnostic, never quoted prose.
+const limitNotice = /^⚠\uFE0F?\s+INVALID_ARGUMENT \(code 400\): The input token count exceeds the maximum number of tokens allowed \((\d+)\); input token count: (\d+)\.?$/
+function overflow(text) {
+  const match = limitNotice.exec(text.trim())
+  if (!match || Number(match[2]) <= Number(match[1])) return null
+  return Object.assign(failure(400, "Input exceeds the model context window (" + match[2] + " input tokens, limit " + match[1] + "). Compact this conversation before continuing."), {
+    code: "context_length_exceeded", kind: "invalid_request_error", noRetry: true,
+  })
+}
 const cancelled = () => failure(499, "the request was cancelled")
 const remove = dir => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
 
+// A matching request may borrow a native conversation only once. Keep
+// fingerprints and handles, never the Turn, client messages or attachments.
+// Release live sessions at the normal host idle deadline. For up to an hour
+// after the answer, an idle session may be resumed from agy's own store.
+const IDLE_MS = 60_000
+const RETAIN_MS = 60 * 60_000
+const MAX_SAVED = 32
+const saved = new Map()
+
+function cool(entry) {
+  const host = entry.host
+  if (!host) return entry.closed
+  clearTimeout(entry.idle)
+  entry.host = null
+  host.routes.delete(entry.route)
+  entry.closed = host.dead ? host.exited :
+    host.rpc("session/close", { sessionId: entry.id }, 5000).catch(() => {
+      entry.failed = host.exited
+      host.retire()
+    })
+  return entry.closed
+}
+
+function take(key) {
+  const entry = saved.get(key)
+  if (!entry) return
+  saved.delete(key)
+  clearTimeout(entry.idle)
+  clearTimeout(entry.timer)
+  return entry
+}
+
+function drop(entry) {
+  cool(entry).then(() => entry.failed).then(() => entry.forget(entry.id)).catch(() => {})
+}
+
+function discard(key) {
+  const entry = take(key)
+  if (entry) drop(entry)
+}
+
+function remember(key, entry) {
+  discard(key)
+  const peers = [...saved].filter(([, e]) => e.home === entry.home)
+  if (peers.length >= MAX_SAVED) discard(peers[0][0])
+  entry.idle = setTimeout(() => {
+    // The last release already scheduled host shutdown. Avoid racing a
+    // session/close RPC against that same shutdown.
+    if (entry.host?.count) cool(entry)
+  }, IDLE_MS)
+  entry.idle.unref?.()
+  entry.timer = setTimeout(() => {
+    if (saved.get(key) === entry) discard(key)
+  }, RETAIN_MS)
+  entry.timer.unref?.()
+  saved.set(key, entry)
+}
+
 export function closeSharedAcp(home) {
+  for (const [key, e] of saved) if (home === undefined || e.home === home) discard(key)
   return Promise.all([...liveHosts].filter(h => home === undefined || h.home === home).map(h => h.stop()))
 }
 
@@ -42,6 +112,7 @@ export async function checkSharedLogin(home, login) {
     throw failure(503, "Could not verify the agy sign-in")
   }
   if (!stamp) throw loginChanged()
+  for (const [key, e] of saved) if (e.home === home && e.stamp !== stamp) discard(key)
   for (const host of liveHosts) {
     if (host.home === home && host.stamp !== stamp) host.stop(loginChanged())
   }
@@ -50,10 +121,32 @@ export async function checkSharedLogin(home, login) {
 
 const loginChanged = () => failure(409, "agy sign-in changed; retry with the current account")
 
+// agy includes the workspace path in both user_rules and user_information.
+// On idle restart recreate the same empty directory, never adopt an existing
+// directory (even one left by a draining host). The name lives only as long
+// as an eligible conversation does. Each host still creates fresh policies.
+function workspace(home, stamp, append) {
+  let prior
+  for (const [key, entry] of saved) {
+    if (entry.home !== home || entry.stamp !== stamp || entry.host) continue
+    prior = entry.workspace
+    if (key === append?.key) break
+  }
+  if (prior) {
+    try {
+      fs.mkdirSync(prior, { mode: 0o700 })
+      return prior
+    } catch {
+      // Never follow a symlink or clear a path that is no longer ours.
+    }
+  }
+  return fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-"))
+}
+
 class Host {
-  constructor({ agy, home, env, args, clientInfo, login }, stamp) {
+  constructor({ agy, home, env, args, clientInfo, login, append }, stamp) {
     this.home = home
-    this.dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-"))
+    this.dir = workspace(home, stamp, append)
     this.policies = path.join(this.dir, "policies")
     fs.mkdirSync(this.policies, { mode: 0o700 })
     this.sessions = new Map()
@@ -97,7 +190,10 @@ class Host {
     this.loginTimer = setTimeout(async () => {
       if (this.dead) return
       try {
-        if (await login() !== this.stamp) return this.stop(loginChanged())
+        if (await login() !== this.stamp) {
+          for (const [key, e] of saved) if (e.home === this.home && e.stamp === this.stamp) discard(key)
+          return this.stop(loginChanged())
+        }
       } catch {
         // A transient failure to read the auth store is not a logout.
       }
@@ -177,8 +273,8 @@ class Host {
   }
 
   async mcp(req, res) {
-    const turn = this.routes.get(req.headers["x-session-key"])
-    if (!turn || turn.ended || req.url !== "/mcp" || req.headers.origin) return res.writeHead(403).end()
+    const route = this.routes.get(req.headers["x-session-key"])
+    if (!route || route.ended || req.url !== "/mcp" || req.headers.origin) return res.writeHead(403).end()
     if (req.method !== "POST") return res.writeHead(405).end()
     const chunks = []
     let size = 0
@@ -193,24 +289,25 @@ class Host {
         .end(JSON.stringify({ jsonrpc: "2.0", id, result, error }))
     }
     if (method === "initialize") return reply({
-      protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: turn.name, version: "1" },
+      protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: route.name, version: "1" },
     })
     if (method === "tools/list") return reply({ tools: [invoke] })
     if (method === "ping") return reply({})
-    if (method === "tools/call" && turn.call(params, reply, res)) return
+    if (method === "tools/call" && route.call?.(params, reply, res)) return
     reply(undefined, { code: -32601, message: "Unknown method or tool" })
   }
 
   release() {
     if (--this.count || this.dead) return
     if (hosts.get(this.home) !== this) return this.stop()
-    this.idle = setTimeout(() => this.stop(), 60000)
+    this.idle = setTimeout(() => this.stop(), IDLE_MS)
     this.idle.unref?.()
   }
 
   stop(error = failure(503, "agy ACP stopped")) {
     if (this.dead) return this.exited
     this.dead = error
+    for (const e of saved.values()) if (e.host === this) cool(e)
     if (hosts.get(this.home) === this) hosts.delete(this.home)
     clearTimeout(this.idle)
     clearTimeout(this.loginTimer)
@@ -255,7 +352,11 @@ class Turn {
     this.onEnd = opts.onEnd
     this.classify = opts.classify
     this.forget = opts.forget
+    this.split = opts.split
+    this.keyOf = opts.keyOf
     this.acp = true
+    // A fork of the same client thread needs its own MCP catalog. Reuse
+    // the name only together with the original native conversation.
     this.name = "t" + nonce(8)
     this.key = nonce(32)
     this.live = { text: "", thinking: "", listeners: new Set() }
@@ -273,55 +374,121 @@ class Turn {
     else signal?.addEventListener("abort", this.abort, { once: true })
   }
 
+  async continuation(opts, caps) {
+    if (!opts.append) return
+    const { key, tail } = opts.append
+    const entry = saved.get(key)
+    if (!entry || entry.home !== this.home || entry.stamp !== this.host.stamp) return
+    const delta = opts.input(tail)
+    if (delta.steps?.length || delta.pdfs?.length) return
+    // No await before take: a parallel fork must start independently.
+    take(key)
+    if (entry.host === this.host) {
+      this.id = entry.id
+    } else {
+      await cool(entry)
+      if (entry.failed || !caps.sessionCapabilities?.resume || !opts.stored(entry.id)) {
+        drop(entry)
+        return
+      }
+      this.seedId = entry.id
+    }
+    this.name = entry.name
+    this.key = entry.route
+    return delta
+  }
+
   async begin(opts) {
     const caps = await this.host.ready
     if (this.ended) throw cancelled()
+    const input = await this.continuation(opts, caps)
+    if (this.ended || this.host.dead) throw cancelled()
+    opts.trace({ transport: "shared", scoped: Boolean(opts.scope), candidate: Boolean(opts.append), resumed: Boolean(input), live: Boolean(this.id) })
+    const { media, steps, pdfs, prompt: raw } = input || opts.input(opts.messages)
     const tools = this.tools.length > 0
     const mcpServers = []
-    if (tools) {
+    if (tools && !this.id) {
       if (!caps.mcpCapabilities?.http) throw failure(503, "Update agy: ACP HTTP MCP support required")
       const url = await (this.host.listening ??= this.host.listen())
       mcpServers.push({ type: "http", name: this.name, url, headers: [{ name: "X-Session-Key", value: this.key }] })
     }
-    this.dir = opts.pdfs?.length ? fs.mkdtempSync(path.join(this.host.dir, "data-")) : null
+    this.dir = pdfs?.length ? fs.mkdtempSync(path.join(this.host.dir, "data-")) : null
     const pdfDir = this.dir && path.join(this.dir, "attachments")
-    const prompt = opts.stagePdfs(pdfDir, opts.pdfs, opts.prompt)
-    const rules = tools
+    const prompt = opts.stagePdfs(pdfDir, pdfs, raw)
+    const append = caps._meta?.antigravity?.systemPrompt?.append === true
+    const rules = this.id && append ? "" : tools
       ? 'Use only call_mcp_tool with ServerName "' + this.name + '", ToolName "invoke" and Arguments {"name":"<tool>", "args":{...}}. Never read files for tool definitions. Your available tools: ' + JSON.stringify(offered(this.tools)) +
         (pdfDir ? " Read attached documents with read_file inside " + pdfDir + "." : "") +
         (opts.search ? " Use search_web for web searches." : "")
       : opts.instructions(false, pdfDir, true, opts.search)
     if (this.ended || this.host.dead) throw cancelled()
+    const text = (append ? "" : rules + "\n\n") + defuseSlashCommands(prompt)
+    // Staged documents, command escaping or inline rules can grow a prompt
+    // after the UTF-8 split. A truncated instruction is not a valid request.
+    if (Buffer.byteLength(text) > 192_000) throw failure(400, "Final ACP message too long. Shorten the message or tool definitions.")
+    if (steps?.length) {
+      if (!caps.sessionCapabilities?.resume || !append) throw failure(503, "Update agy: long conversations need ACP session/resume and system prompt support")
+      // A fresh conversation per replay, scoped to this host's workspace.
+      // No existing CLI or sibling conversation is ever selected by name.
+      this.seedId = opts.seed(steps, this.host.dir)
+      if (!this.seedId) throw failure(503, "Could not prepare ACP history")
+    }
     if (tools) this.host.routes.set(this.key, this)
-    const append = caps._meta?.antigravity?.systemPrompt?.append === true
-    const session = await this.host.rpc("session/new", {
-      cwd: this.host.dir, mcpServers,
-      ...(append ? { _meta: { antigravity: { systemPrompt: { append: rules } } } } : {}),
-    })
-    if (typeof session?.sessionId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(session.sessionId) || this.host.sessions.has(session.sessionId)) throw failure(502, "Invalid or duplicate ACP session id")
-    this.id = session.sessionId
+    let session
+    if (!this.id) {
+      session = await this.host.rpc(this.seedId ? "session/resume" : "session/new", {
+        ...(this.seedId ? { sessionId: this.seedId } : {}),
+        cwd: this.host.dir, mcpServers,
+        ...(append ? { _meta: { antigravity: { systemPrompt: { append: rules } } } } : {}),
+      })
+      if (this.seedId && session?.sessionId !== this.seedId) throw failure(502, "agy did not resume the requested conversation")
+      if (typeof session?.sessionId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(session.sessionId) || this.host.sessions.has(session.sessionId)) throw failure(502, "Invalid or duplicate ACP session id")
+      this.id = session.sessionId
+    }
     this.host.sessions.set(this.id, this)
     this.policy = path.join(this.host.policies, this.id + ".json")
     fs.writeFileSync(this.policy, JSON.stringify({ server: tools ? this.name : null, search: opts.search, pdfDir }), { flag: "wx", mode: 0o600 })
     if (this.ended || this.host.dead) throw cancelled()
-    if (opts.model && session.models?.currentModelId !== opts.model) {
+    if (session && opts.model && session.models?.currentModelId !== opts.model) {
       await this.host.rpc("session/set_model", { sessionId: this.id, modelId: opts.model })
     }
     if (this.ended || this.host.dead) throw cancelled()
-    const blocks = opts.media.map(m => ({ type: "image", mimeType: m.type, data: m.data.toString("base64") }))
+    const blocks = media.map(m => ({ type: "image", mimeType: m.type, data: m.data.toString("base64") }))
     if (blocks.length && !caps.promptCapabilities?.image) throw failure(400, "This agy ACP version does not support image prompts")
-    blocks.push({ type: "text", text: (append ? "" : rules + "\n\n") + defuseSlashCommands(prompt) })
+    blocks.push({ type: "text", text })
     this.arm()
-    this.request = this.host.rpc("session/prompt", { sessionId: this.id, prompt: blocks }, 0)
-    this.request.then(result => {
-      if (this.ended) return
+    this.prompt(blocks)
+  }
+
+  prompt(blocks) {
+    const request = this.host.rpc("session/prompt", { sessionId: this.id, prompt: blocks }, 0)
+    this.request = request
+    request.then(result => {
+      if (this.ended || this.request !== request) return
       if (result?.stopReason !== "end_turn") return this.close(failure(502, "agy ACP stopped: " + result?.stopReason))
       this.usage = result.usage ?? this.usage
+      if (this.notice) {
+        // agy can finish with a quota banner and no generation. Do not
+        // cache that banner as an answer, or treat quoted prose as stderr.
+        if (this.live.thinking === this.thought && !usageDelta(this.usage, this.billed).total_tokens) {
+          const error = overflow(this.notice)
+          if (error) return this.close(error)
+          const info = this.classify({ replyText: this.notice }, this.home)
+          if (info) return this.close(Object.assign(new Error(info.message), info, { kind: info.code }))
+        }
+        this.live.text += this.notice
+        this.notice = ""
+      }
       this.close(null)
-    }, error => this.close(this.classifyError(error)))
+    }, error => {
+      if (this.request === request) this.close(this.classifyError(error))
+    })
+    return request
   }
 
   classifyError(error) {
+    const exceeded = overflow(error.message || "")
+    if (exceeded) return exceeded
     const info = this.classify(error.message, this.home)
     return info ? Object.assign(new Error(info.message), info, { kind: info.code }) : error
   }
@@ -340,7 +507,23 @@ class Turn {
     this.usage = update._meta?.antigravity?.turnUsage ?? this.usage
     const key = { agent_message_chunk: "text", agent_thought_chunk: "thinking" }[update.sessionUpdate]
     if (key && update.content?.type === "text") {
-      this.live[key] += update.content.text
+      // Keep the warning out of the response stream until its status is
+      // known. Real replies, including those starting with a warning sign,
+      // are delivered intact on usage, on a tool call, or at end_turn.
+      if (key === "text" && this.live.text === this.sent &&
+          (this.notice || update.content.text.trimStart().startsWith("⚠")) &&
+          !usageDelta(this.usage, this.billed).total_tokens) {
+        this.notice = (this.notice || "") + update.content.text
+        if (this.notice.length <= 256) return
+        this.live.text += this.notice
+        this.notice = ""
+      } else {
+        if (this.notice) {
+          this.live.text += this.notice
+          this.notice = ""
+        }
+        this.live[key] += update.content.text
+      }
       for (const listener of this.live.listeners) listener()
     }
   }
@@ -367,6 +550,10 @@ class Turn {
     clearTimeout(this.timer)
     clearTimeout(this.idle)
     const id = "call_" + nonce(16)
+    if (this.notice) {
+      this.live.text += this.notice
+      this.notice = ""
+    }
     this.calls.set(id, reply)
     res.once("close", () => {
       if (this.calls.has(id)) this.close(failure(502, "agy disconnected during a tool call"))
@@ -386,9 +573,40 @@ class Turn {
     return true
   }
 
-  // The caller replays the history for oversized results instead of giving
-  // agy an offloaded file it cannot read.
-  steer() { return false }
+  // Keep the original MCP call pending until agy has accepted the
+  // attachments and all of the output into this very same conversation.
+  async steer(text, media, ids) {
+    if (this.ended || !this.request || ids.length !== 1 || !this.calls.has(ids[0])) return false
+    const caps = await this.host.ready
+    if (media.length && !caps.promptCapabilities?.image) return false
+    const images = media.map(m => ({ type: "image", mimeType: m.type, data: m.data.toString("base64") }))
+    const pieces = this.split(defuseSlashCommands(text))
+    for (const [i, piece] of pieces.entries()) {
+      if (this.ended || !this.calls.has(ids[0])) return false
+      const prompt = i ? [] : images
+      prompt.push({ type: "text", text: piece })
+      // agy 1.6 hands the running turn to the newest prompt. It resolves
+      // the *old* RPC, leaving the replacement pending until generation.
+      const previous = this.request
+      const next = this.prompt(prompt)
+      let timer
+      try {
+        const result = await Promise.race([previous, next.then(() => null),
+          new Promise(resolve => { timer = setTimeout(resolve, 10000, null) })])
+        if (result?.stopReason !== "end_turn" || this.ended) return false
+        // turnUsage starts again at zero for a replacement prompt.
+        this.billed = this.usage = undefined
+      } catch {
+        return false
+      } finally {
+        clearTimeout(timer)
+        // After a failed handoff, dispose() already owns the replacement.
+        // A missing reply to the superseded RPC must not retain this turn.
+        this.host.pending.delete(previous.id)
+      }
+    }
+    return !this.ended
+  }
 
   enqueue(stop) {
     if (this.resolve) {
@@ -416,22 +634,50 @@ class Turn {
     this.onEnd(this)
     for (const reply of this.calls.values()) reply({ isError: true, content: [{ type: "text", text: "Session closed" }] })
     this.calls.clear()
-    this.enqueue(error ? { error } : { text: this.live.text })
+    const final = error ? { error } : { text: this.live.text }
+    if (!error && this.keyOf && this.messages && !this.dir && !this.historyCut && this.id && !this.starting) {
+      const answer = this.live.text.slice(this.sent.length).trim()
+      if (answer) {
+        const key = this.keyOf(this.home, this.scope, this.fit, this.messages, answer)
+        this.dispose(key).finally(() => this.enqueue(final))
+        return
+      }
+    }
+    this.enqueue(final)
     if (!this.starting) this.dispose()
   }
 
-  async dispose() {
+  async dispose(saveKey) {
     const host = this.host
-    host.routes.delete(this.key)
-    let deferCleanup = false
+    let deferCleanup = hosts.get(host.home) !== host
+    const reusable = saveKey && this.id && !deferCleanup && !host.dead
+    // Starting or prompting a sibling sends roots/list_changed to every
+    // MCP server. A 403 drops the idle server from agy's next system
+    // prompt and can remove call_mcp_tool. Keep discovery alive without
+    // retaining a Turn or allowing tool execution between requests.
+    if (reusable && this.tools.length) host.routes.set(this.key, { name: this.name })
+    else host.routes.delete(this.key)
     if (this.id) {
       host.sessions.delete(this.id)
+      if (reusable) {
+        if (this.policy) await remove(this.policy)
+        if (!host.dead && hosts.get(host.home) === host) {
+          remember(saveKey, {
+            id: this.id, name: this.name, home: this.home, stamp: host.stamp,
+            forget: this.forget, host, workspace: host.dir, route: this.key,
+          })
+          host.release()
+          return
+        }
+        host.routes.delete(this.key)
+      }
       if (this.request) {
         host.pending.delete(this.request.id)
         if (this.error) host.send({ method: "session/cancel", params: { sessionId: this.id } })
       }
       try {
         await host.rpc("session/close", { sessionId: this.id }, 5000)
+        deferCleanup = false
       } catch {
         deferCleanup = true
         // New requests get a fresh host. Existing siblings keep this one.
@@ -440,7 +686,7 @@ class Turn {
     }
     // A late reply can still touch a conversation that timed out. Keep
     // only its id and cleanup callback, never the turn's history, until exit.
-    const id = this.id
+    const id = this.id || this.seedId
     const forget = this.forget
     if (id && forget) {
       if (deferCleanup) host.exited.then(() => forget(id)).catch(() => {})

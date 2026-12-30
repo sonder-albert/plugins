@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Magpie + agy + Neon on POSIX. Requires a disposable, signed-in test profile."""
+"""Live Magpie + agy on POSIX. Requires a disposable, signed-in test profile."""
 import json
 import os
 import secrets
@@ -84,7 +84,8 @@ def exercise(profile, provider, control, cases):
         sock.bind(("127.0.0.1", 0))
         env["MAGPIE_ADDR"] = "127.0.0.1:%d" % sock.getsockname()[1]
     url = "http://" + env["MAGPIE_ADDR"] + "/v1/"
-    model = provider + "/gemini-4-neon"
+    model = os.environ.get("MAGPIE_E2E_MODEL") or provider + "/gemini-4-neon"
+    assert model.startswith(provider + "/")
     http = build_opener(ProxyHandler({}))
     relay = control / "agy"
     shutil.copyfile(__file__, relay)
@@ -142,7 +143,9 @@ def exercise(profile, provider, control, cases):
         (control / op).touch()
         with ThreadPoolExecutor(1) as pool:
             first = pool.submit(ping, op == "resume")
-            wait(lambda: old in records("session/" + op), 60)
+            # An answered session may stay open for 60 seconds while its
+            # sibling is parked. Observe the actual close before pausing.
+            wait(lambda: old in records("session/" + op), 150 if op == "close" else 60)
             time.sleep(5.4 if op == "close" else 45.5)
             ping()
             assert len(records("started")) == starts + 1 and not gone(old)
@@ -197,9 +200,9 @@ if __name__ == "__main__":
         assert Path(os.environ["AGY_PATH"]).is_absolute()
         provider, *cases = sys.argv[1:]
         assert provider in ("agy-shared", "agy-tui") and set(json.loads(auth.read_text())) == {provider}
-        allowed = {"close", "new", "logout"}
+        allowed = {"close", "new", "resume", "logout"}
         if provider == "agy-shared":
-            allowed.update(["resume", "relink"])
+            allowed.add("relink")
         assert cases and set(cases) <= allowed and "logout" not in cases[:-1]
         with tempfile.TemporaryDirectory(dir=home) as work:
             exercise(home, provider, Path(work), cases)

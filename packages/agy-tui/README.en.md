@@ -12,10 +12,17 @@ In the provider editor enable **Share an ACP process across chats**, or run
 Disable the switch and unset the variable to return to the default TUI path.
 
 In this mode a plugin host starts one `agy acp --process-per-session=false`
-per active account for chat. Each independent request gets its own ACP session.
-Tool results with matching caller/session/subagent, call ID, history, model and
-tools continue the same session. The last answer closes it; subsequent turns
-replay the supplied history. Send the full conversation and preserve tool IDs.
+per active account for chat. Send the full conversation and preserve tool IDs.
+When the account, caller, session, subagent, model and effort, tools, search setting,
+history and previous answer match, new messages can continue the native session.
+Only one concurrent fork can claim it. Edits, missing scope or replaced history
+trigger a replay. Up to 32 completed session handles per account are kept for
+one hour. The plugin can resume from agy's store after an idle exit. Set
+`AGY_TUI_CARRY=0` to disable continuation. The server decides whether a cache hit occurs.
+Long text is split by UTF-8 byte count. A long initial request uses a separate
+native history. Images and large tool results can continue a pending tool turn.
+Idle sessions accept MCP notifications and serve the generic tool list without
+allowing tool execution.
 The server exits after 60 idle seconds. Never pause the shared process: a parked
 session holds a callback, not a terminal. Shared ACP sets no default cap on requests, sessions or tool waits. Explicit
 gateway limits, a positive AGY_TUI_MAX_PARKED, timeouts and provider quotas
@@ -30,6 +37,8 @@ are separate from the chat pool. A process crash interrupts its active sessions;
 the next request starts a new process.
 
 If closing a session fails or opening one times out, the next request starts a new process. The previous process can briefly coexist with it while its other sessions finish. Signing out or replacing a login stops that account’s active and draining processes, including pending tool calls.
+
+Set `MAGPIE_E2E_URL` to a dedicated local gateway and `MAGPIE_E2E_MODEL=agy-tui/gemini-4-neon`. Run `node test/cache.e2e.mjs siblings 12000 3` to check that tools survive sibling activity, and `node test/cache.e2e.mjs mixed 20000 3 220000` for images and large tool results. Set `MAGPIE_E2E_CATALOG` to the Magpie-generated Codex model catalog JSON and run `node test/codex-agents.e2e.mjs follow` to verify two rounds on the same native Codex child threads and the parent's combined answer. These live checks consume model quota.
 
 For a live lifecycle test on macOS or Linux, set `AGY_PATH` to the absolute path of agy and `MAGPIE_E2E_HOME` to a disposable profile under the system temporary directory. Install this checkout and sign in only to `agy-tui` in that profile. Run `python3 test/lifecycle.e2e.py agy-tui close new logout` from the package directory. It starts its own loopback gateway, pauses a real test child to trigger timeouts and checks the original tool result. **Consumes model quota and signs the test profile out.**
 

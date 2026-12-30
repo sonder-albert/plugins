@@ -1683,9 +1683,53 @@ export function seedSteps(messages, budget = INPUT_BUDGET) {
 export function seedOf(home, messages) {
   if (!canSeed()) return null
   const { steps, prompt, media, pdfs } = seedSteps(messages)
-  const id = writeConversation(home, steps)
-  if (id) made.add(id)
+  const id = seedHistory(home, steps)
   return id ? { id, prompt, media, ...(pdfs?.length ? { pdfs } : {}), seeded: true } : null
+}
+
+function seedHistory(home, steps, ws) {
+  const id = writeConversation(home, steps, { ws })
+  if (id) made.add(id)
+  return id
+}
+
+// Match the complete client prefix, including the answer the client actually
+// received. Never choose a native session by thread ID or tool name alone.
+function sharedKey(home, scope, fit, messages, answer) {
+  return sha(JSON.stringify([home, scope, fit, chatKey(normalizeCallIds(messages)), contentKey(answer)]))
+}
+
+function sharedAppend(home, scope, fit, messages) {
+  const j = messages.findLastIndex(m => m?.role === "assistant")
+  if (j < 1 || j + 1 >= messages.length || messages[j].tool_calls?.length || !replyText(messages[j].content)) return
+  const tail = messages.slice(j + 1)
+  if (!tail.every(m => ["system","developer","user"].includes(m?.role)) || !tail.some(m => m.role === "user")) return
+  return { key: sharedKey(home, scope, fit, messages.slice(0, j), messages[j].content), tail }
+}
+
+// ACP joins the text blocks of session/prompt into ONE agy user step.
+// Past 192,000 bytes the suffix (often the actual task or tool result)
+// disappears. Keep the short path, but resume longer requests from the
+// same structured history as the TUI. Never send a partial replay.
+function sharedInput(messages) {
+  // Skip formatting and decoding twice on an obviously large history.
+  let length = 0
+  for (const m of messages) {
+    if (typeof m?.content === "string") length += m.content.length
+    if (length > INPUT_BUDGET) break
+  }
+  if (length <= INPUT_BUDGET) {
+    try {
+      const input = turnOf(messages, INPUT_BUDGET)
+      if (!input.cut && bytes(input.prompt) <= INPUT_BUDGET) return input
+    } catch (error) {
+      if (!error.long) throw error
+    }
+  }
+  if (!canSeed() || process.env.AGY_TUI_SEED === "0") {
+    throw unfit("Long ACP conversations need local conversation storage. Enable it or compact this conversation.")
+  }
+  return seedSteps(messages, INPUT_BUDGET)
 }
 
 // writeMedia writes a turn's images and videos into dir, named in order
@@ -4760,6 +4804,10 @@ async function launch({ agy, home, model, tools = [], search = false, helper = m
 // using the supplied history.
 const parked = new Map()
 
+function sharedEnded(turn) {
+  if (parked.get(turn.parkedKey)?.turn === turn) takeParked(turn.parkedKey)
+}
+
 function parkedKey(home, scope, id) {
   return JSON.stringify([home, scope, id])
 }
@@ -4867,17 +4915,29 @@ export function parkedPrefixMatches(waitingMessages, messages, changes = [], at 
     ? waitingMessages.slice(0, -1)
     : null
   if (trimmed && prefixKey === chatKey(trimmed)) return true
+  return matchParkedRows(parkedRows(waitingMessages), prefix, changes, has)
+}
+
+// A shared turn only needs the existing bounded prefix matcher while
+// waiting for MCP. In particular, keep no base64 attachments in the queue.
+function parkedRows(messages) {
+  const views = [keptRows(messages, [])]
+  const last = messages.at(-1)
+  if (last?.role === "user" && last.content === CONTINUE_NOTE) views.unshift(keptRows(messages.slice(0, -1), []))
+  return views
+}
+
+function matchParkedRows(views, prefix, changes, has) {
   const rows = prefix.map(rowOf)
   const hashes = rows.map(rowHash)
-  const matches = (expected) => {
+  return views.some(view => {
     const found = []
-    const fit = rowsMatched({ ...keptRows(expected, []), cleared: has.cleared }, rows, hashes, found, false)
+    const fit = rowsMatched({ ...view, cleared: has.cleared }, rows, hashes, found, false)
     if (fit == null) return false
     changes.push(...found)
     has.cleared = fit.cleared
     return true
-  }
-  return trimmed ? matches(trimmed) || matches(waitingMessages) : matches(waitingMessages)
+  })
 }
 
 // A client may cut its earlier history down between two steps of one turn
@@ -6766,7 +6826,9 @@ function jsonError(status, message, headers = {}, type = "agy_tui_error", more =
 // was out till tomorrow was rested an hour, and the account first in the
 // order was asked for it again every hour (CNYellowMaster on X).
 function failureResponse(error) {
-  return jsonError(error.status ?? 502, error.message, error.headers, error.kind, error.retryAfter ? { resets_in_seconds: error.retryAfter } : {})
+  const more = error.retryAfter ? { resets_in_seconds: error.retryAfter } : {}
+  if (error.code === "context_length_exceeded") Object.assign(more, { code: error.code, param: "input" })
+  return jsonError(error.status ?? 502, error.message, error.headers, error.kind, more)
 }
 
 const ACP_CLIENT_INFO = { name: "agy-tui", version: "1" }
@@ -6908,6 +6970,10 @@ function since(turn, text, had = turn.sent) {
 // stopped ends a response at a call: the turn waits for its result
 function stopped(turn, calls) {
   turn.watch(null)
+  if (turn.acp && turn.messages) {
+    turn.prefixRows = parkedRows(normalizeCallIds(turn.messages))
+    turn.messages = null
+  }
   turn.sent = turn.live.text
   turn.thought = turn.live.thinking
   turn.searchesSent = turn.live.searches?.length ?? 0
@@ -7157,6 +7223,7 @@ export function streamOf(id, model, turn, parallel = true, offered = new Set(), 
         const refusal = error.kind
           ? { type: error.kind, status: error.status, ...(error.noRetry ? { noRetry: true } : {}), ...(error.retryAfter ? { resets_in_seconds: error.retryAfter } : {}) }
           : { type: "agy_tui_error", ...(error.status ? { status: error.status } : {}) }
+        if (error.code === "context_length_exceeded") Object.assign(refusal, { code: error.code, param: "input" })
         try { c.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: error.message, ...refusal } })}\n\n`)) } catch {}
       } finally {
         halt()
@@ -7382,7 +7449,9 @@ export async function handle(home, input, init = {}, { chatSearches = false, sea
       // history, so the usage is the compacted chat's (#1991)
       const changes = fallback ? fallback.changes : []
       const has = fallback ? fallback.has : { cleared: waiting.cleared }
-      const same = fallback ? true : parkedPrefixMatches(waiting.messages, body.messages, changes, at, has)
+      const same = fallback ? true : waiting.prefixRows
+        ? at >= 0 && matchParkedRows(waiting.prefixRows, normalizeCallIds(body.messages.slice(0, at)), changes, has)
+        : parkedPrefixMatches(waiting.messages, body.messages, changes, at, has)
       const cut = !same && waiting.holding?.() === true && parkedHistoryCut(waiting.messages, body.messages, entry.calls, at)
       // the last of the calls it held is answered: its next step would be
       // the model reading all the client cut, and reporting it (below)
@@ -7460,6 +7529,7 @@ export async function handle(home, input, init = {}, { chatSearches = false, sea
         }
       }
       if (replies && waiting.replyAll(replies)) {
+        waiting.prefixRows = null
         waiting.messages = body.messages
         waiting.cleared = has.cleared
         // agy still has the history the client cut, and would report all
@@ -7509,23 +7579,29 @@ export async function handle(home, input, init = {}, { chatSearches = false, sea
       if (!help.includes("--process-per-session") || !help.includes("--include-default-customizations")) {
         return jsonError(503, "Update agy: shared ACP needs --process-per-session=false and --include-default-customizations=false")
       }
-      // ACP takes structured blocks, not terminal pastes. Never silently
-      // truncate the history of a request that moved between workers.
-      const input = turnOf(messages, 16 * 1024 * 1024)
-      if (input.cut) throw unfit("Conversation too large for ACP; compact it first")
-      if (input.media.some(m => kindOf(m.type) === "video")) throw unfit("For video input use the TUI transport")
-      if (input.pdfs?.length && !/^gemini-/.test(model)) throw unfit("Only Gemini takes PDF or Office documents")
+      const fit = fitOf(agyModel, tools, nativeSearch)
+      const carry = scope && carrying()
       const args = ["acp", "--process-per-session=false", "--include-default-customizations=false", ...await telemetryArgs(agy)]
       settleHome(home)
       if (signal?.aborted) return jsonError(499, "the request was cancelled")
       const active = sharedTurn({
         login,
-        ...input, agy, args, home, env: agyEnv(home), scope, signal, messages, model: agyModel,
-        tools, search: nativeSearch, fit: fitOf(agyModel, tools, nativeSearch),
+        agy, args, home, env: agyEnv(home), scope, signal, messages, model: agyModel,
+        tools, search: nativeSearch, fit,
+        append: carry && sharedAppend(home, scope, fit, messages),
+        keyOf: carry && sharedKey, trace: traceCarry,
+        stored: (cid) => fs.existsSync(conversationDb(home, cid)),
+        input: (items) => {
+          const input = sharedInput(items)
+          if (input.media.some(m => kindOf(m.type) === "video")) throw unfit("For video input use the TUI transport")
+          if (input.pdfs?.length && !/^gemini-/.test(model)) throw unfit("Only Gemini takes PDF or Office documents")
+          return input
+        },
         clientInfo: ACP_CLIENT_INFO, timeout: turnTimeout(), idleTimeout: idleTimeout(),
-        instructions: sessionInstructions, stagePdfs, classify: classifyAgyFailure,
-        onEnd: t => { if (parked.get(t.parkedKey)?.turn === t) takeParked(t.parkedKey) },
-        forget: cid => forget(brainOf(home), cid),
+        instructions: sessionInstructions, stagePdfs, classify: classifyAgyFailure, split: steerMessages,
+        seed: (steps, ws) => seedHistory(home, steps, ws),
+        onEnd: sharedEnded,
+        forget: forget.bind(null, brainOf(home)),
       })
       return respond(id, model, await raceAbort(active, signal), body, searchCards)
     }
